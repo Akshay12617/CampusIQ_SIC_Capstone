@@ -1,0 +1,161 @@
+from fastapi import Depends, FastAPI, HTTPException, status
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, ConfigDict, EmailStr, Field
+from sqlalchemy.orm import Session
+
+from .database import Base, engine, get_db
+from .models import Student
+
+Base.metadata.create_all(bind=engine)
+
+app = FastAPI(
+    title="CampusIQ API",
+    description="Backend API for the AI-Based Smart Campus Management System",
+    version="0.2.0",
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:3000"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+class StudentCreate(BaseModel):
+    roll_number: str = Field(min_length=1, max_length=30)
+    full_name: str = Field(min_length=1, max_length=120)
+    email: EmailStr | None = None
+    department: str = Field(min_length=1, max_length=100)
+    class_name: str = Field(min_length=1, max_length=50)
+
+
+class StudentUpdate(StudentCreate):
+    pass
+
+
+class StudentResponse(StudentCreate):
+    id: int
+    model_config = ConfigDict(from_attributes=True)
+
+
+@app.get("/")
+def root():
+    return {
+        "message": "CampusIQ API is running",
+        "version": "0.2.0",
+        "status": "online",
+    }
+
+
+@app.get("/health")
+def health_check():
+    return {"status": "healthy"}
+
+
+@app.get("/api/roles")
+def get_roles():
+    return {
+        "roles": [
+            "Administrator",
+            "Faculty",
+            "Student",
+            "Campus Monitor",
+        ]
+    }
+
+
+@app.post(
+    "/api/students",
+    response_model=StudentResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_student(student: StudentCreate, db: Session = Depends(get_db)):
+    existing_roll = (
+        db.query(Student)
+        .filter(Student.roll_number == student.roll_number)
+        .first()
+    )
+    if existing_roll:
+        raise HTTPException(status_code=409, detail="Roll number already exists")
+
+    if student.email:
+        existing_email = (
+            db.query(Student)
+            .filter(Student.email == student.email)
+            .first()
+        )
+        if existing_email:
+            raise HTTPException(status_code=409, detail="Email already exists")
+
+    new_student = Student(**student.model_dump())
+    db.add(new_student)
+    db.commit()
+    db.refresh(new_student)
+    return new_student
+
+
+@app.get("/api/students", response_model=list[StudentResponse])
+def list_students(db: Session = Depends(get_db)):
+    return db.query(Student).order_by(Student.roll_number).all()
+
+
+@app.get("/api/students/{student_id}", response_model=StudentResponse)
+def get_student(student_id: int, db: Session = Depends(get_db)):
+    student = db.query(Student).filter(Student.id == student_id).first()
+    if not student:
+        raise HTTPException(status_code=404, detail="Student not found")
+    return student
+
+
+@app.put("/api/students/{student_id}", response_model=StudentResponse)
+def update_student(
+    student_id: int,
+    details: StudentUpdate,
+    db: Session = Depends(get_db),
+):
+    student = db.query(Student).filter(Student.id == student_id).first()
+    if not student:
+        raise HTTPException(status_code=404, detail="Student not found")
+
+    duplicate_roll = (
+        db.query(Student)
+        .filter(
+            Student.roll_number == details.roll_number,
+            Student.id != student_id,
+        )
+        .first()
+    )
+    if duplicate_roll:
+        raise HTTPException(status_code=409, detail="Roll number already exists")
+
+    if details.email:
+        duplicate_email = (
+            db.query(Student)
+            .filter(
+                Student.email == details.email,
+                Student.id != student_id,
+            )
+            .first()
+        )
+        if duplicate_email:
+            raise HTTPException(status_code=409, detail="Email already exists")
+
+    for key, value in details.model_dump().items():
+        setattr(student, key, value)
+
+    db.commit()
+    db.refresh(student)
+    return student
+
+
+@app.delete("/api/students/{student_id}")
+def delete_student(student_id: int, db: Session = Depends(get_db)):
+    student = db.query(Student).filter(Student.id == student_id).first()
+    if not student:
+        raise HTTPException(status_code=404, detail="Student not found")
+
+    db.delete(student)
+    db.commit()
+    return {"message": "Student deleted successfully"}

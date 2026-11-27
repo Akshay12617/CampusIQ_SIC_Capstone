@@ -1,0 +1,851 @@
+
+from datetime import date as DateValue, time as TimeValue
+from typing import Literal
+
+from fastapi import Depends, FastAPI, HTTPException, status
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, ConfigDict, EmailStr, Field
+from sqlalchemy.orm import Session
+
+from .database import Base, engine, get_db
+from .models import Student, AttendanceSession, AttendanceRecord, ManualAttendanceRecord, CampusClass, TimetableEntry
+
+# Create database tables if they do not already exist.
+Base.metadata.create_all(bind=engine)
+
+app = FastAPI(
+    title="CampusIQ API",
+    description="Backend API for the AI-Based Smart Campus Management System",
+    version="0.3.0",
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:3000", "http://localhost:3001"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+# --------------------------------------------------
+# STUDENT MANAGEMENT
+# --------------------------------------------------
+
+class StudentCreate(BaseModel):
+    roll_number: str = Field(min_length=1, max_length=30)
+    full_name: str = Field(min_length=1, max_length=120)
+    email: EmailStr | None = None
+    department: str = Field(min_length=1, max_length=100)
+    class_name: str = Field(min_length=1, max_length=50)
+
+
+class StudentUpdate(StudentCreate):
+    pass
+
+
+class StudentResponse(StudentCreate):
+    id: int
+    model_config = ConfigDict(from_attributes=True)
+
+
+@app.get("/")
+def root():
+    return {
+        "message": "CampusIQ API is running",
+        "version": "0.3.0",
+        "status": "online",
+    }
+
+
+@app.get("/health")
+def health_check():
+    return {"status": "healthy"}
+
+
+@app.get("/api/roles")
+def get_roles():
+    return {
+        "roles": [
+            "Administrator",
+            "Faculty",
+            "Student",
+            "Campus Monitor",
+        ]
+    }
+
+
+@app.post(
+    "/api/students",
+    response_model=StudentResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_student(student: StudentCreate, db: Session = Depends(get_db)):
+    existing_roll = (
+        db.query(Student)
+        .filter(Student.roll_number == student.roll_number)
+        .first()
+    )
+    if existing_roll:
+        raise HTTPException(status_code=409, detail="Roll number already exists")
+
+    if student.email:
+        existing_email = (
+            db.query(Student)
+            .filter(Student.email == student.email)
+            .first()
+        )
+        if existing_email:
+            raise HTTPException(status_code=409, detail="Email already exists")
+
+    new_student = Student(**student.model_dump())
+    db.add(new_student)
+    db.commit()
+    db.refresh(new_student)
+    return new_student
+
+
+@app.get("/api/students", response_model=list[StudentResponse])
+def list_students(db: Session = Depends(get_db)):
+    return db.query(Student).order_by(Student.roll_number).all()
+
+
+@app.get("/api/students/{student_id}", response_model=StudentResponse)
+def get_student(student_id: int, db: Session = Depends(get_db)):
+    student = db.query(Student).filter(Student.id == student_id).first()
+    if not student:
+        raise HTTPException(status_code=404, detail="Student not found")
+    return student
+
+
+@app.put("/api/students/{student_id}", response_model=StudentResponse)
+def update_student(
+    student_id: int,
+    details: StudentUpdate,
+    db: Session = Depends(get_db),
+):
+    student = db.query(Student).filter(Student.id == student_id).first()
+    if not student:
+        raise HTTPException(status_code=404, detail="Student not found")
+
+    normalized_roll = details.roll_number.strip().upper()
+    if not normalized_roll:
+        raise HTTPException(status_code=422, detail="Roll number cannot be empty")
+    if normalized_roll != student.roll_number.strip().upper():
+        raise HTTPException(
+            status_code=409,
+            detail="Roll number changes require a dedicated identity-migration process.",
+        )
+
+    duplicate_roll = (
+        db.query(Student)
+        .filter(
+            Student.roll_number == details.roll_number,
+            Student.id != student_id,
+        )
+        .first()
+    )
+    if duplicate_roll:
+        raise HTTPException(status_code=409, detail="Roll number already exists")
+
+    if details.email:
+        duplicate_email = (
+            db.query(Student)
+            .filter(
+                Student.email == details.email,
+                Student.id != student_id,
+            )
+            .first()
+        )
+        if duplicate_email:
+            raise HTTPException(status_code=409, detail="Email already exists")
+
+    student_data = details.model_dump()
+    student_data["roll_number"] = normalized_roll
+    for key, value in student_data.items():
+        setattr(student, key, value)
+
+    db.commit()
+    db.refresh(student)
+    return student
+
+
+@app.delete("/api/students/{student_id}")
+def delete_student(student_id: int, db: Session = Depends(get_db)):
+    student = db.query(Student).filter(Student.id == student_id).first()
+    if not student:
+        raise HTTPException(status_code=404, detail="Student not found")
+
+    # Prevent deletion if attendance records refer to this student.
+    attendance_exists = (
+        db.query(AttendanceRecord)
+        .filter(AttendanceRecord.student_id == student_id)
+        .first()
+    )
+    if attendance_exists:
+        raise HTTPException(
+            status_code=409,
+            detail="This student has attendance records and cannot be deleted.",
+        )
+
+    db.delete(student)
+    db.commit()
+    return {"message": "Student deleted successfully"}
+
+
+# --------------------------------------------------
+# ATTENDANCE MANAGEMENT
+# --------------------------------------------------
+
+class AttendanceSessionCreate(BaseModel):
+    class_name: str = Field(min_length=1, max_length=50)
+    subject: str = Field(min_length=1, max_length=120)
+    session_date: DateValue
+    start_time: TimeValue
+    end_time: TimeValue
+
+
+class AttendanceSessionResponse(AttendanceSessionCreate):
+    id: int
+    model_config = ConfigDict(from_attributes=True)
+
+
+class AttendanceRecordUpdate(BaseModel):
+    status: Literal["Present", "Absent", "Pending Review"]
+    notes: str | None = Field(default=None, max_length=500)
+
+
+@app.post(
+    "/api/attendance/sessions",
+    response_model=AttendanceSessionResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_attendance_session(
+    details: AttendanceSessionCreate,
+    db: Session = Depends(get_db),
+):
+    if details.end_time <= details.start_time:
+        raise HTTPException(
+            status_code=422,
+            detail="End time must be after start time",
+        )
+
+    students = (
+        db.query(Student)
+        .filter(Student.class_name == details.class_name)
+        .all()
+    )
+    if not students:
+        raise HTTPException(
+            status_code=404,
+            detail="No students found for this class. Add students first.",
+        )
+
+    existing = (
+        db.query(AttendanceSession)
+        .filter(
+            AttendanceSession.class_name == details.class_name,
+            AttendanceSession.session_date == details.session_date,
+            AttendanceSession.subject == details.subject,
+            AttendanceSession.start_time == details.start_time,
+        )
+        .first()
+    )
+    if existing:
+        raise HTTPException(
+            status_code=409,
+            detail="An attendance session already exists for this class, date, subject, and start time",
+        )
+
+    attendance_session = AttendanceSession(**details.model_dump())
+    db.add(attendance_session)
+    db.flush()
+
+    # Create a pending attendance record for every student in the class.
+    for student in students:
+        db.add(
+            AttendanceRecord(
+                session_id=attendance_session.id,
+                student_id=student.id,
+                status="Pending Review",
+                source="Manual",
+            )
+        )
+
+    db.commit()
+    db.refresh(attendance_session)
+    return attendance_session
+
+
+@app.get(
+    "/api/attendance/sessions",
+    response_model=list[AttendanceSessionResponse],
+)
+def list_attendance_sessions(db: Session = Depends(get_db)):
+    return (
+        db.query(AttendanceSession)
+        .order_by(
+            AttendanceSession.session_date.desc(),
+            AttendanceSession.start_time.desc(),
+        )
+        .all()
+    )
+
+
+@app.get("/api/attendance/records")
+def list_attendance_records(
+    session_id: int | None = None,
+    class_name: str | None = None,
+    session_date: DateValue | None = None,
+    db: Session = Depends(get_db),
+):
+    query = (
+        db.query(AttendanceRecord, Student, AttendanceSession)
+        .join(Student, AttendanceRecord.student_id == Student.id)
+        .join(
+            AttendanceSession,
+            AttendanceRecord.session_id == AttendanceSession.id,
+        )
+    )
+
+    if session_id is not None:
+        query = query.filter(AttendanceRecord.session_id == session_id)
+
+    if class_name:
+        query = query.filter(AttendanceSession.class_name == class_name)
+
+    if session_date:
+        query = query.filter(AttendanceSession.session_date == session_date)
+
+    results = query.order_by(
+        AttendanceSession.session_date.desc(),
+        Student.roll_number,
+    ).all()
+
+    return [
+        {
+            "id": record.id,
+            "session_id": record.session_id,
+            "student_id": student.id,
+            "roll_number": student.roll_number,
+            "full_name": student.full_name,
+            "class_name": attendance_session.class_name,
+            "subject": attendance_session.subject,
+            "session_date": attendance_session.session_date,
+            "start_time": attendance_session.start_time,
+            "end_time": attendance_session.end_time,
+            "status": record.status,
+            "source": record.source,
+            "notes": record.notes,
+        }
+        for record, student, attendance_session in results
+    ]
+
+
+@app.put("/api/attendance/records/{record_id}")
+def update_attendance_record(
+    record_id: int,
+    details: AttendanceRecordUpdate,
+    db: Session = Depends(get_db),
+):
+    record = (
+        db.query(AttendanceRecord)
+        .filter(AttendanceRecord.id == record_id)
+        .first()
+    )
+    if not record:
+        raise HTTPException(
+            status_code=404,
+            detail="Attendance record not found",
+        )
+
+    record.status = details.status
+    record.notes = details.notes
+    record.source = "Manual Review"
+
+    db.commit()
+    db.refresh(record)
+
+    return {
+        "message": "Attendance record updated",
+        "id": record.id,
+        "status": record.status,
+        "notes": record.notes,
+        "source": record.source,
+    }
+
+
+@app.get("/api/attendance/summary")
+def attendance_summary(
+    session_id: int | None = None,
+    db: Session = Depends(get_db),
+):
+    query = db.query(AttendanceRecord)
+
+    if session_id is not None:
+        query = query.filter(AttendanceRecord.session_id == session_id)
+
+    records = query.all()
+
+    return {
+        "total": len(records),
+        "present": sum(record.status == "Present" for record in records),
+        "absent": sum(record.status == "Absent" for record in records),
+        "pending_review": sum(
+            record.status == "Pending Review" for record in records
+        ),
+    }
+
+# --------------------------------------------------
+# CLASS MANAGEMENT
+# --------------------------------------------------
+
+class CampusClassCreate(BaseModel):
+    class_name: str = Field(min_length=1, max_length=50)
+    department: str = Field(min_length=1, max_length=100)
+    section: str = Field(min_length=1, max_length=30)
+    academic_year: str = Field(min_length=1, max_length=20)
+
+
+class CampusClassResponse(CampusClassCreate):
+    id: int
+    model_config = ConfigDict(from_attributes=True)
+
+
+@app.post(
+    "/api/classes",
+    response_model=CampusClassResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_campus_class(
+    details: CampusClassCreate,
+    db: Session = Depends(get_db),
+):
+    class_name = details.class_name.strip()
+    if db.query(CampusClass).filter(CampusClass.class_name == class_name).first():
+        raise HTTPException(status_code=409, detail="This class already exists.")
+
+    data = details.model_dump()
+    data["class_name"] = class_name
+    data["department"] = data["department"].strip()
+    data["section"] = data["section"].strip()
+    data["academic_year"] = data["academic_year"].strip()
+
+    item = CampusClass(**data)
+    db.add(item)
+    try:
+        db.commit()
+        db.refresh(item)
+    except Exception:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Could not create this class.")
+    return item
+
+
+@app.get("/api/classes", response_model=list[CampusClassResponse])
+def list_campus_classes(db: Session = Depends(get_db)):
+    return db.query(CampusClass).order_by(CampusClass.class_name).all()
+
+
+# --------------------------------------------------
+# WEEKLY TIMETABLE MANAGEMENT
+# --------------------------------------------------
+
+WEEKDAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+
+
+class TimetableEntryCreate(BaseModel):
+    class_name: str = Field(min_length=1, max_length=50)
+    subject: str = Field(min_length=1, max_length=120)
+    faculty_name: str = Field(min_length=1, max_length=120)
+    room: str = Field(min_length=1, max_length=50)
+    day_of_week: Literal[
+        "Monday", "Tuesday", "Wednesday", "Thursday",
+        "Friday", "Saturday", "Sunday"
+    ]
+    start_time: TimeValue
+    end_time: TimeValue
+
+
+class TimetableEntryResponse(TimetableEntryCreate):
+    id: int
+    model_config = ConfigDict(from_attributes=True)
+
+
+@app.post(
+    "/api/timetable",
+    response_model=TimetableEntryResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_timetable_entry(
+    details: TimetableEntryCreate,
+    db: Session = Depends(get_db),
+):
+    if details.end_time <= details.start_time:
+        raise HTTPException(status_code=422, detail="End time must be after start time.")
+
+    if not db.query(CampusClass).filter(
+        CampusClass.class_name == details.class_name
+    ).first():
+        raise HTTPException(
+            status_code=404,
+            detail="Class not found. Create the class first.",
+        )
+
+    # Do not schedule two sessions for the same class at overlapping times.
+    entries = db.query(TimetableEntry).filter(
+        TimetableEntry.class_name == details.class_name,
+        TimetableEntry.day_of_week == details.day_of_week,
+    ).all()
+
+    for entry in entries:
+        overlaps = (
+            details.start_time < entry.end_time
+            and details.end_time > entry.start_time
+        )
+        if overlaps:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Schedule conflicts with {entry.subject} "
+                       f"({entry.start_time.strftime('%H:%M')}-"
+                       f"{entry.end_time.strftime('%H:%M')}).",
+            )
+
+    # A faculty member or room cannot be assigned to two overlapping classes.
+    all_entries = db.query(TimetableEntry).filter(
+        TimetableEntry.day_of_week == details.day_of_week
+    ).all()
+
+    for entry in all_entries:
+        overlaps = (
+            details.start_time < entry.end_time
+            and details.end_time > entry.start_time
+        )
+        same_faculty = entry.faculty_name.casefold() == details.faculty_name.strip().casefold()
+        same_room = entry.room.casefold() == details.room.strip().casefold()
+
+        if overlaps and (same_faculty or same_room):
+            conflict = "faculty member" if same_faculty else "room"
+            raise HTTPException(
+                status_code=409,
+                detail=f"Schedule conflict: this {conflict} is already assigned "
+                       f"to {entry.class_name} ({entry.subject}).",
+            )
+
+    item = TimetableEntry(
+        **{
+            **details.model_dump(),
+            "class_name": details.class_name.strip(),
+            "subject": details.subject.strip(),
+            "faculty_name": details.faculty_name.strip(),
+            "room": details.room.strip(),
+        }
+    )
+    db.add(item)
+    db.commit()
+    db.refresh(item)
+    return item
+
+
+@app.get("/api/timetable", response_model=list[TimetableEntryResponse])
+def list_timetable_entries(
+    class_name: str | None = None,
+    day_of_week: str | None = None,
+    db: Session = Depends(get_db),
+):
+    query = db.query(TimetableEntry)
+
+    if class_name:
+        query = query.filter(TimetableEntry.class_name == class_name)
+
+    if day_of_week:
+        if day_of_week not in WEEKDAYS:
+            raise HTTPException(
+                status_code=422,
+                detail="day_of_week must be a valid weekday name.",
+            )
+        query = query.filter(TimetableEntry.day_of_week == day_of_week)
+
+    return query.order_by(
+        TimetableEntry.day_of_week,
+        TimetableEntry.start_time,
+    ).all()
+
+
+@app.delete("/api/timetable/{entry_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_timetable_entry(
+    entry_id: int,
+    db: Session = Depends(get_db),
+):
+    item = db.query(TimetableEntry).filter(TimetableEntry.id == entry_id).first()
+    if not item:
+        raise HTTPException(status_code=404, detail="Timetable entry not found.")
+    db.delete(item)
+    db.commit()
+
+
+# --------------------------------------------------
+# CAMPUSIQ: MANUAL ATTENDANCE vs AI COMPARISON
+# --------------------------------------------------
+
+class AIComparisonCheckpoint(BaseModel):
+    seconds: float = Field(ge=0)
+    recognized_roll_numbers: list[str] = Field(default_factory=list)
+    faces_detected: int = Field(default=0, ge=0)
+    unidentified_faces: int = Field(default=0, ge=0)
+
+
+class AIComparisonRequest(BaseModel):
+    session_id: int
+    ai_report_id: int | None = None
+    ai_class_name: str
+    ai_subject: str
+    ai_session_date: str
+    ai_start_time: str
+    ai_end_time: str
+    checkpoints: list[AIComparisonCheckpoint] = Field(
+        min_length=3,
+        max_length=3,
+    )
+
+
+
+class ManualAttendanceItem(BaseModel):
+    student_id: int
+    status: Literal["Present", "Absent"]
+    notes: str | None = Field(default=None, max_length=500)
+
+
+class ManualAttendanceSave(BaseModel):
+    records: list[ManualAttendanceItem] = Field(min_length=1)
+
+
+@app.get("/api/attendance/sessions/{session_id}/manual-attendance")
+def get_manual_attendance(session_id: int, db: Session = Depends(get_db)):
+    attendance_session = (
+        db.query(AttendanceSession)
+        .filter(AttendanceSession.id == session_id)
+        .first()
+    )
+    if not attendance_session:
+        raise HTTPException(status_code=404, detail="Attendance session not found")
+
+    students = (
+        db.query(Student)
+        .filter(Student.class_name == attendance_session.class_name)
+        .order_by(Student.roll_number)
+        .all()
+    )
+
+    existing = {
+        item.student_id: item
+        for item in db.query(ManualAttendanceRecord)
+        .filter(ManualAttendanceRecord.session_id == session_id)
+        .all()
+    }
+
+    changed = False
+    for student in students:
+        if student.id not in existing:
+            item = ManualAttendanceRecord(
+                session_id=session_id,
+                student_id=student.id,
+                status="Pending Review",
+            )
+            db.add(item)
+            existing[student.id] = item
+            changed = True
+
+    if changed:
+        db.commit()
+
+    return [
+        {
+            "id": existing[student.id].id,
+            "session_id": session_id,
+            "student_id": student.id,
+            "roll_number": student.roll_number,
+            "full_name": student.full_name,
+            "class_name": student.class_name,
+            "status": existing[student.id].status,
+            "notes": existing[student.id].notes,
+        }
+        for student in students
+    ]
+
+
+@app.put("/api/attendance/sessions/{session_id}/manual-attendance")
+def save_manual_attendance(
+    session_id: int,
+    details: ManualAttendanceSave,
+    db: Session = Depends(get_db),
+):
+    attendance_session = (
+        db.query(AttendanceSession)
+        .filter(AttendanceSession.id == session_id)
+        .first()
+    )
+    if not attendance_session:
+        raise HTTPException(status_code=404, detail="Attendance session not found")
+
+    students = (
+        db.query(Student)
+        .filter(Student.class_name == attendance_session.class_name)
+        .all()
+    )
+    roster_ids = {student.id for student in students}
+    submitted_ids = [item.student_id for item in details.records]
+
+    if len(submitted_ids) != len(set(submitted_ids)):
+        raise HTTPException(status_code=422, detail="Duplicate student IDs were submitted")
+
+    if set(submitted_ids) != roster_ids:
+        raise HTTPException(
+            status_code=422,
+            detail="Submit exactly one attendance status for every student in this class.",
+        )
+
+    existing = {
+        item.student_id: item
+        for item in db.query(ManualAttendanceRecord)
+        .filter(ManualAttendanceRecord.session_id == session_id)
+        .all()
+    }
+
+    for item in details.records:
+        record = existing.get(item.student_id)
+        if record is None:
+            record = ManualAttendanceRecord(
+                session_id=session_id,
+                student_id=item.student_id,
+            )
+            db.add(record)
+
+        record.status = item.status
+        record.notes = item.notes
+
+    try:
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise HTTPException(status_code=500, detail="Could not save faculty attendance")
+
+    return {
+        "message": "Faculty attendance saved successfully",
+        "session_id": session_id,
+        "students_saved": len(details.records),
+        "official_attendance_changed": False,
+    }
+
+
+@app.post("/api/attendance/compare-ai")
+def compare_manual_attendance_with_ai(
+    details: AIComparisonRequest,
+    db: Session = Depends(get_db),
+):
+    attendance_session = (
+        db.query(AttendanceSession)
+        .filter(AttendanceSession.id == details.session_id)
+        .first()
+    )
+
+    if not attendance_session:
+        raise HTTPException(status_code=404, detail="Attendance session not found")
+
+    # Prevent comparing an AI report with a different class or session.
+    if (
+        details.ai_class_name != attendance_session.class_name
+        or details.ai_subject != attendance_session.subject
+        or details.ai_session_date != attendance_session.session_date.isoformat()
+        or details.ai_start_time != attendance_session.start_time.strftime("%H:%M")
+        or details.ai_end_time != attendance_session.end_time.strftime("%H:%M")
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="AI report details do not match the selected attendance session",
+        )
+
+    records = (
+        db.query(ManualAttendanceRecord, Student)
+        .join(Student, ManualAttendanceRecord.student_id == Student.id)
+        .filter(ManualAttendanceRecord.session_id == attendance_session.id)
+        .all()
+    )
+
+    students = (
+        db.query(Student)
+        .filter(Student.class_name == attendance_session.class_name)
+        .all()
+    )
+    if not students:
+        raise HTTPException(status_code=404, detail="No students found for this class")
+
+    roster = {student.roll_number for student in students}
+    manual_by_roll = {
+        student.roll_number: record.status
+        for record, student in records
+    }
+    manual_present = {
+        roll for roll, value in manual_by_roll.items() if value == "Present"
+    }
+    manual_absent = {
+        roll for roll, value in manual_by_roll.items() if value == "Absent"
+    }
+    pending = roster - manual_present - manual_absent
+
+    checkpoint_results = []
+    all_recognized = set()
+
+    for checkpoint in details.checkpoints:
+        recognized = set(checkpoint.recognized_roll_numbers)
+        recognized_in_roster = recognized & roster
+        unknown_roll_numbers = recognized - roster
+
+        all_recognized.update(recognized_in_roster)
+
+        checkpoint_results.append({
+            "seconds": checkpoint.seconds,
+            "faces_detected": checkpoint.faces_detected,
+            "unidentified_faces": checkpoint.unidentified_faces,
+            "recognized_students": len(recognized_in_roster),
+            "manual_present_confirmed_by_ai": sorted(
+                manual_present & recognized_in_roster
+            ),
+            "manual_present_not_recognized": sorted(
+                manual_present - recognized_in_roster
+            ),
+            "manual_absent_but_recognized_review": sorted(
+                manual_absent & recognized_in_roster
+            ),
+            "pending_students_recognized": sorted(
+                pending & recognized_in_roster
+            ),
+            "recognized_roll_numbers_outside_class": sorted(
+                unknown_roll_numbers
+            ),
+        })
+
+    return {
+        "session_id": attendance_session.id,
+        "ai_report_id": details.ai_report_id,
+        "class_name": attendance_session.class_name,
+        "subject": attendance_session.subject,
+        "session_date": attendance_session.session_date.isoformat(),
+        "roster_size": len(roster),
+        "manual_attendance": {
+            "present": len(manual_present),
+            "absent": len(manual_absent),
+            "pending_review": len(pending),
+        },
+        "unique_roster_students_recognized_across_checkpoints": len(
+            all_recognized
+        ),
+        "roster_students_not_recognized_across_checkpoints": sorted(
+            roster - all_recognized
+        ),
+        "checkpoints": checkpoint_results,
+        "important_note": (
+            "AI non-recognition is not proof of absence. "
+            "Discrepancies require human review. No attendance records were changed."
+        ),
+    }

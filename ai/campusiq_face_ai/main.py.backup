@@ -1,0 +1,375 @@
+
+from collections import defaultdict
+from datetime import datetime
+import cv2
+import json
+import numpy as np
+
+from fastapi import FastAPI, Depends, HTTPException
+from sqlalchemy.orm import Session
+from sqlalchemy import select
+from fastapi.middleware.cors import CORSMiddleware
+
+from .db import Base, engine, get_db
+from .models import Enrollment, Candidate
+from .schemas import EnrollRequest, ProcessVideoRequest, ReviewRequest
+from .vision import (
+    read_faces,
+    frame_faces,
+    best_match,
+    sample_video_at,
+    normalized,
+)
+from .config import MATCH_THRESHOLD, MIN_OBSERVATIONS
+
+
+Base.metadata.create_all(bind=engine)
+
+app = FastAPI(
+    title="CampusIQ Face AI Service",
+    description=(
+        "Local development service for consented face enrollment, "
+        "video analysis, and attendance candidates."
+    ),
+    version="0.1.0",
+)
+
+
+@app.get("/health")
+def health():
+    return {
+        "status": "healthy",
+        "service": "campusiq-face-ai",
+        "match_threshold": MATCH_THRESHOLD,
+    }
+
+
+def get_enrollments(db: Session):
+    result = []
+
+    for item in db.scalars(select(Enrollment)).all():
+        try:
+            embedding = np.asarray(
+                json.loads(item.embedding_json),
+                dtype=np.float32,
+            )
+            result.append((item.roll_number, embedding))
+        except (ValueError, TypeError):
+            continue
+
+    return result
+
+
+@app.post("/enroll")
+def enroll(
+    payload: EnrollRequest,
+    db: Session = Depends(get_db),
+):
+    vectors = []
+
+    for image_path in payload.image_paths:
+        try:
+            faces = read_faces(image_path)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+        if len(faces) != 1:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    f"Expected exactly one face in {image_path}; "
+                    f"found {len(faces)}"
+                ),
+            )
+
+        vectors.append(normalized(faces[0]))
+
+    mean_vector = normalized(np.mean(np.stack(vectors), axis=0))
+
+    existing = (
+        db.query(Enrollment)
+        .filter(Enrollment.roll_number == payload.roll_number)
+        .first()
+    )
+
+    if existing:
+        existing.embedding_json = json.dumps(mean_vector.tolist())
+        existing.source_count = len(vectors)
+    else:
+        db.add(
+            Enrollment(
+                roll_number=payload.roll_number,
+                embedding_json=json.dumps(mean_vector.tolist()),
+                source_count=len(vectors),
+            )
+        )
+
+    db.commit()
+
+    return {
+        "message": "Enrollment saved",
+        "roll_number": payload.roll_number,
+        "images_used": len(vectors),
+    }
+
+
+@app.get("/enrollments")
+def list_enrollments(db: Session = Depends(get_db)):
+    rows = db.scalars(select(Enrollment)).all()
+
+    return [
+        {
+            "roll_number": row.roll_number,
+            "source_count": row.source_count,
+            "created_at": row.created_at,
+        }
+        for row in rows
+    ]
+
+
+@app.post("/process-video")
+def process_video(
+    payload: ProcessVideoRequest,
+    db: Session = Depends(get_db),
+):
+    if payload.first_check_seconds == payload.second_check_seconds:
+        raise HTTPException(
+            status_code=422,
+            detail="The two checkpoint times must differ.",
+        )
+
+    if payload.start_time >= payload.end_time:
+        raise HTTPException(
+            status_code=422,
+            detail="end_time must be later than start_time.",
+        )
+
+    try:
+        first_frame = sample_video_at(
+            payload.video_path,
+            payload.first_check_seconds,
+        )
+        second_frame = sample_video_at(
+            payload.video_path,
+            payload.second_check_seconds,
+        )
+
+        first_embeddings = frame_faces(first_frame)
+        second_embeddings = frame_faces(second_frame)
+
+    except (ValueError, cv2.error, OSError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    enrollments = get_enrollments(db)
+
+    if not enrollments:
+        raise HTTPException(
+            status_code=409,
+            detail="No students enrolled. Call POST /enroll first.",
+        )
+
+    def scores_for(embeddings):
+        scores = defaultdict(list)
+
+        for embedding in embeddings:
+            roll, score = best_match(embedding, enrollments)
+
+            if roll is not None:
+                scores[roll].append(score)
+
+        return {
+            roll: max(score_list)
+            for roll, score_list in scores.items()
+        }
+
+    first_scores = scores_for(first_embeddings)
+    second_scores = scores_for(second_embeddings)
+
+    all_rolls = set(first_scores) | set(second_scores)
+    results = []
+
+    for roll in sorted(all_rolls):
+        s1 = first_scores.get(roll, 0.0)
+        s2 = second_scores.get(roll, 0.0)
+
+        observations = int(s1 > 0) + int(s2 > 0)
+
+        proposed_status = (
+            "Present"
+            if observations >= MIN_OBSERVATIONS
+            else "Pending Review"
+        )
+
+        proposed_notes = (
+            "Automatic high-confidence match at both checkpoints."
+            if proposed_status == "Present"
+            else "Matched at only one checkpoint; review required."
+        )
+
+        # Look for an existing candidate from the same exact session.
+        existing = db.scalars(
+            select(Candidate)
+            .where(
+                Candidate.roll_number == roll,
+                Candidate.class_name == payload.class_name,
+                Candidate.subject == payload.subject,
+                Candidate.session_date == payload.session_date,
+                Candidate.start_time == payload.start_time,
+                Candidate.end_time == payload.end_time,
+            )
+            .order_by(
+                Candidate.created_at.desc(),
+                Candidate.id.desc(),
+            )
+        ).first()
+
+        if existing is not None:
+            # Preserve the decision and notes of a human-reviewed record.
+            if existing.reviewed_at is None:
+                existing.first_score = s1
+                existing.second_score = s2
+                existing.observations = observations
+                existing.status = proposed_status
+                existing.notes = proposed_notes
+
+                action = "updated"
+            else:
+                action = "preserved_reviewed"
+
+            results.append(
+                {
+                    "roll_number": roll,
+                    "first_score": round(s1, 4),
+                    "second_score": round(s2, 4),
+                    "observations": observations,
+                    "status": existing.status,
+                    "record_id": existing.id,
+                    "action": action,
+                }
+            )
+
+        else:
+            candidate = Candidate(
+                roll_number=roll,
+                class_name=payload.class_name,
+                subject=payload.subject,
+                session_date=payload.session_date,
+                start_time=payload.start_time,
+                end_time=payload.end_time,
+                first_score=s1,
+                second_score=s2,
+                observations=observations,
+                status=proposed_status,
+                notes=proposed_notes,
+            )
+
+            db.add(candidate)
+            db.flush()
+
+            results.append(
+                {
+                    "roll_number": roll,
+                    "first_score": round(s1, 4),
+                    "second_score": round(s2, 4),
+                    "observations": observations,
+                    "status": proposed_status,
+                    "record_id": candidate.id,
+                    "action": "created",
+                }
+            )
+
+    db.commit()
+
+    return {
+        "message": (
+            "Video processed. Candidates are stored for verification; "
+            "verify results before importing into official attendance."
+        ),
+        "faces_detected": {
+            "first_checkpoint": len(first_embeddings),
+            "second_checkpoint": len(second_embeddings),
+        },
+        "candidates": results,
+        "threshold": MATCH_THRESHOLD,
+    }
+
+
+@app.get("/attendance-candidates")
+def attendance_candidates(
+    class_name: str | None = None,
+    session_date: str | None = None,
+    db: Session = Depends(get_db),
+):
+    query = select(Candidate).order_by(Candidate.created_at.desc())
+
+    if class_name:
+        query = query.where(Candidate.class_name == class_name)
+
+    if session_date:
+        query = query.where(Candidate.session_date == session_date)
+
+    rows = db.scalars(query).all()
+
+    return [
+        {
+            "id": row.id,
+            "roll_number": row.roll_number,
+            "class_name": row.class_name,
+            "subject": row.subject,
+            "session_date": row.session_date,
+            "start_time": row.start_time,
+            "end_time": row.end_time,
+            "first_score": row.first_score,
+            "second_score": row.second_score,
+            "observations": row.observations,
+            "status": row.status,
+            "notes": row.notes,
+            "created_at": row.created_at,
+            "reviewed_at": row.reviewed_at,
+        }
+        for row in rows
+    ]
+
+
+@app.post("/attendance-candidates/{candidate_id}/review")
+def review_candidate(
+    candidate_id: int,
+    payload: ReviewRequest,
+    db: Session = Depends(get_db),
+):
+    candidate = db.get(Candidate, candidate_id)
+
+    if candidate is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Candidate not found",
+        )
+
+    candidate.status = payload.status
+    candidate.notes = (
+        payload.notes or "Reviewed by an authorized operator."
+    )
+    candidate.reviewed_at = datetime.utcnow()
+
+    db.commit()
+
+    return {
+        "id": candidate.id,
+        "roll_number": candidate.roll_number,
+        "status": candidate.status,
+        "reviewed_at": candidate.reviewed_at,
+    }
+
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+        "http://localhost:3001",
+        "http://127.0.0.1:3001",
+    ],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
